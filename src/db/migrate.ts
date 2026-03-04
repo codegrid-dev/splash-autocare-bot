@@ -4,7 +4,7 @@ import { pool } from './client.js';
 import { logger } from '../utils/logger.js';
 
 async function migrate() {
-  const migrationsDir = path.resolve(path.dirname(process.argv[1] || '.'), 'db', 'migrations');
+  const migrationsDir = path.resolve(path.dirname(process.argv[1] || '.'), 'migrations');
   const files = fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort();
 
   for (const file of files) {

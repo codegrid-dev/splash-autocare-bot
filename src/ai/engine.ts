@@ -1,4 +1,4 @@
-import Anthropic from '@anthropic-ai/sdk';
+import OpenAI from 'openai';
 import { env } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 import { detectLanguage } from '../utils/language.js';
@@ -13,7 +13,7 @@ import { sendTextReply } from '../channels/sender.js';
 import { executeToolCall } from '../actions/index.js';
 import type { IncomingMessage } from '../channels/types.js';
 
-const anthropic = new Anthropic({ apiKey: env.anthropicApiKey });
+const openai = new OpenAI({ apiKey: env.openaiApiKey });
 const systemPrompt = buildSystemPrompt();
 
 /**
@@ -51,18 +51,18 @@ export async function handleIncomingMessage(incoming: IncomingMessage): Promise<
       mediaType: incoming.mediaType,
     });
 
-    // 4. Build conversation history for Claude
+    // 4. Build conversation history
     const messageHistory = await buildMessageHistory(conversation);
     const conversationContext = buildConversationContext(conversation);
 
-    // 5. Call Claude API
-    const response = await callClaude(
+    // 5. Call OpenAI API
+    const response = await callOpenAI(
       conversationContext,
       messageHistory,
       incoming
     );
 
-    // 6. Process Claude's response (text + tool calls)
+    // 6. Process response (text + tool calls)
     await processResponse(response, conversation, incoming, messageHistory);
 
     const duration = Date.now() - startTime;
@@ -85,22 +85,23 @@ export async function handleIncomingMessage(incoming: IncomingMessage): Promise<
   }
 }
 
-async function callClaude(
+async function callOpenAI(
   conversationContext: string,
-  messageHistory: Anthropic.MessageParam[],
+  messageHistory: OpenAI.ChatCompletionMessageParam[],
   incoming: IncomingMessage
-): Promise<Anthropic.Message> {
+): Promise<OpenAI.ChatCompletion> {
   const fullSystemPrompt = `${systemPrompt}\n\n${conversationContext}`;
 
-  // If there's no message history yet, create initial user message
-  const messages: Anthropic.MessageParam[] = messageHistory.length > 0
-    ? messageHistory
-    : [{ role: 'user' as const, content: incoming.text || '[Image received]' }];
+  const messages: OpenAI.ChatCompletionMessageParam[] = [
+    { role: 'system', content: fullSystemPrompt },
+    ...(messageHistory.length > 0
+      ? messageHistory
+      : [{ role: 'user' as const, content: incoming.text || '[Image received]' }]),
+  ];
 
-  const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-6',
+  const response = await openai.chat.completions.create({
+    model: 'gpt-4o',
     max_tokens: 1024,
-    system: fullSystemPrompt,
     tools: AI_TOOLS,
     messages,
   });
@@ -109,26 +110,32 @@ async function callClaude(
 }
 
 async function processResponse(
-  response: Anthropic.Message,
+  response: OpenAI.ChatCompletion,
   conversation: ConversationRow,
   incoming: IncomingMessage,
-  messageHistory: Anthropic.MessageParam[]
+  messageHistory: OpenAI.ChatCompletionMessageParam[]
 ): Promise<void> {
-  let textResponse = '';
-  const toolResults: Array<{ toolUseId: string; result: string }> = [];
+  const choice = response.choices[0];
+  if (!choice) return;
 
-  for (const block of response.content) {
-    if (block.type === 'text') {
-      textResponse += block.text;
-    }
+  const message = choice.message;
+  let textResponse = message.content || '';
+  const toolCalls = message.tool_calls || [];
 
-    if (block.type === 'tool_use') {
-      logger.info({ tool: block.name, input: block.input }, 'AI tool call');
+  // Execute tool calls if any
+  if (toolCalls.length > 0) {
+    const toolResults: Array<{ toolCallId: string; result: string }> = [];
+
+    for (const toolCall of toolCalls) {
+      const toolName = toolCall.function.name;
+      const toolInput = JSON.parse(toolCall.function.arguments);
+
+      logger.info({ tool: toolName, input: toolInput }, 'AI tool call');
 
       try {
         const result = await executeToolCall(
-          block.name,
-          block.input as Record<string, unknown>,
+          toolName,
+          toolInput as Record<string, unknown>,
           {
             conversationId: conversation.id,
             channel: incoming.channel,
@@ -139,46 +146,36 @@ async function processResponse(
           }
         );
 
-        toolResults.push({ toolUseId: block.id, result });
+        toolResults.push({ toolCallId: toolCall.id, result });
       } catch (error) {
-        logger.error({ err: error, tool: block.name }, 'Tool execution failed');
-        toolResults.push({ toolUseId: block.id, result: 'Tool execution failed' });
+        logger.error({ err: error, tool: toolName }, 'Tool execution failed');
+        toolResults.push({ toolCallId: toolCall.id, result: 'Tool execution failed' });
       }
     }
-  }
 
-  // If there were tool calls, get the final response via continuation
-  if (response.stop_reason === 'tool_use' && toolResults.length > 0) {
-    // Use the pre-built messageHistory (before any saves) to avoid duplication.
-    // Structure: [history...] + [Claude's tool-use response] + [tool results]
-    const continuationMessages: Anthropic.MessageParam[] = [
+    // Get the final response after tool execution
+    const fullSystemPrompt = `${systemPrompt}\n\n${buildConversationContext(conversation)}`;
+
+    const continuationMessages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: 'system', content: fullSystemPrompt },
       ...messageHistory,
-      { role: 'assistant' as const, content: response.content },
-      {
-        role: 'user' as const,
-        content: toolResults.map(tr => ({
-          type: 'tool_result' as const,
-          tool_use_id: tr.toolUseId,
-          content: tr.result,
-        })),
-      },
+      { role: 'assistant', content: message.content, tool_calls: toolCalls },
+      ...toolResults.map(tr => ({
+        role: 'tool' as const,
+        tool_call_id: tr.toolCallId,
+        content: tr.result,
+      })),
     ];
 
-    const followUp = await anthropic.messages.create({
-      model: 'claude-sonnet-4-6',
+    const followUp = await openai.chat.completions.create({
+      model: 'gpt-4o',
       max_tokens: 1024,
-      system: `${systemPrompt}\n\n${buildConversationContext(conversation)}`,
       tools: AI_TOOLS,
       messages: continuationMessages,
     });
 
-    // The follow-up text is the actual reply to send to the customer
-    textResponse = '';
-    for (const block of followUp.content) {
-      if (block.type === 'text') {
-        textResponse += block.text;
-      }
-    }
+    const followUpChoice = followUp.choices[0];
+    textResponse = followUpChoice?.message?.content || '';
 
     if (textResponse) {
       await saveMessage(conversation.id, 'assistant', textResponse);

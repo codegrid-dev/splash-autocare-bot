@@ -29,8 +29,8 @@ export const env = {
   whatsappBusinessAccountId: required('WHATSAPP_BUSINESS_ACCOUNT_ID'),
   whatsappAccessToken: required('WHATSAPP_ACCESS_TOKEN'),
 
-  // Claude AI
-  anthropicApiKey: required('ANTHROPIC_API_KEY'),
+  // OpenAI
+  openaiApiKey: required('OPENAI_API_KEY'),
 
   // PostgreSQL
   databaseUrl: required('DATABASE_URL'),

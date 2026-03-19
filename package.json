@@ -13,7 +13,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.78.0",
+    "openai": "^4.73.0",
     "dotenv": "^17.3.1",
     "fastify": "^5.7.4",
     "googleapis": "^171.4.0",
